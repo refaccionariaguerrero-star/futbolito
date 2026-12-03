@@ -3,8 +3,10 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 8080;
 
-// Salas activas en memoria: code -> { code, durationSec, level, players: [{ ws, id, name, goals }], timer, remaining, status }
+// Salas activas en memoria:
+// code -> { code, hostId, durationSec, level, status, remaining, timer, players: [{ ws, id, name, team, goals }] }
 const rooms = new Map();
+let nextPlayerSeq = 1;
 
 function generateRoomCode() {
   const digits = Math.floor(100 + Math.random() * 900);
@@ -18,7 +20,36 @@ function sendJson(ws, payload) {
   }
 }
 
-function broadcast(room, payload) {
+function teamGoals(room, team) {
+  return room.players
+    .filter((p) => p.team === team)
+    .reduce((acc, p) => acc + p.goals, 0);
+}
+
+function buildRoster(room) {
+  return room.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    team: p.team,
+    goals: p.goals,
+    isHost: p.id === room.hostId
+  }));
+}
+
+function broadcastRoomState(room, extra = {}) {
+  const payload = {
+    type: "room_state",
+    code: room.code,
+    hostId: room.hostId,
+    status: room.status,
+    durationSec: room.durationSec,
+    remaining: room.remaining,
+    level: room.level,
+    goalsA: teamGoals(room, "A"),
+    goalsB: teamGoals(room, "B"),
+    players: buildRoster(room),
+    ...extra
+  };
   room.players.forEach((p) => sendJson(p.ws, payload));
 }
 
@@ -30,38 +61,33 @@ function startMatch(room) {
     p.goals = 0;
   });
 
-  const [p1, p2] = room.players;
-  broadcast(room, {
-    type: "match_start",
-    code: room.code,
-    durationSec: room.durationSec,
-    level: room.level,
-    p1: { id: p1.id, name: p1.name, goals: 0 },
-    p2: { id: p2.id, name: p2.name, goals: 0 }
-  });
+  broadcastRoomState(room, { event: "match_start" });
 
   room.timer = setInterval(() => {
     room.remaining -= 1;
-    broadcast(room, {
-      type: "tick",
-      remaining: Math.max(0, room.remaining)
-    });
     if (room.remaining <= 0) {
       clearInterval(room.timer);
       room.timer = null;
+      room.remaining = 0;
       room.status = "finished";
-      const [a, b] = room.players;
-      let winnerId = "draw";
-      if (a && b) {
-        if (a.goals > b.goals) winnerId = a.id;
-        else if (b.goals > a.goals) winnerId = b.id;
-      }
-      broadcast(room, {
-        type: "match_end",
-        winnerId,
-        p1: a ? { id: a.id, name: a.name, goals: a.goals } : null,
-        p2: b ? { id: b.id, name: b.name, goals: b.goals } : null
+
+      const goalsA = teamGoals(room, "A");
+      const goalsB = teamGoals(room, "B");
+      const winnerTeam = goalsA > goalsB ? "A" : goalsB > goalsA ? "B" : "DRAW";
+      const sorted = [...room.players].sort((a, b) => b.goals - a.goals);
+      const mvp = sorted.length > 0 && sorted[0].goals > 0
+        ? `${sorted[0].name} (${sorted[0].goals})`
+        : "";
+
+      broadcastRoomState(room, {
+        event: "match_end",
+        winnerTeam,
+        mvp
       });
+    } else {
+      room.players.forEach((p) =>
+        sendJson(p.ws, { type: "tick", remaining: room.remaining })
+      );
     }
   }, 1000);
 }
@@ -73,14 +99,14 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("Futbolito 1 vs 1 WebSocket Server activo");
+  res.end("Futbolito Multijugador por Equipos (WebSocket) activo");
 });
 
 const wss = new WebSocketServer({ server });
 
 wss.on("connection", (ws) => {
   let currentRoom = null;
-  let playerId = null;
+  const playerId = `p${nextPlayerSeq++}`;
 
   ws.on("message", (raw) => {
     let msg;
@@ -96,30 +122,26 @@ wss.on("connection", (ws) => {
         ? Number(msg.durationSec)
         : 60;
       const level = [1, 2, 3, 4].includes(Number(msg.level)) ? Number(msg.level) : 2;
-      playerId = "p1";
       const player = {
         ws,
         id: playerId,
-        name: String(msg.name || "Jugador 1").slice(0, 18),
+        name: String(msg.name || "Jugador").slice(0, 18),
+        team: "A",
         goals: 0
       };
       currentRoom = {
         code,
+        hostId: playerId,
         durationSec,
         level,
-        players: [player],
-        timer: null,
+        status: "waiting",
         remaining: durationSec,
-        status: "waiting"
+        timer: null,
+        players: [player]
       };
       rooms.set(code, currentRoom);
-      sendJson(ws, {
-        type: "room_created",
-        code,
-        playerId,
-        durationSec,
-        level
-      });
+      sendJson(ws, { type: "welcome", playerId });
+      broadcastRoomState(currentRoom);
       return;
     }
 
@@ -130,21 +152,51 @@ wss.on("connection", (ws) => {
         sendJson(ws, { type: "error", message: `La sala ${code} no existe.` });
         return;
       }
-      if (room.players.length >= 2) {
-        sendJson(ws, { type: "error", message: "La sala ya está llena." });
+      if (room.status === "playing") {
+        sendJson(ws, { type: "error", message: "El partido ya está en curso." });
         return;
       }
-      playerId = "p2";
+      const countA = room.players.filter((p) => p.team === "A").length;
+      const countB = room.players.filter((p) => p.team === "B").length;
+      const autoTeam = countB <= countA ? "B" : "A";
       const player = {
         ws,
         id: playerId,
-        name: String(msg.name || "Jugador 2").slice(0, 18),
+        name: String(msg.name || "Jugador").slice(0, 18),
+        team: autoTeam,
         goals: 0
       };
       room.players.push(player);
       currentRoom = room;
-      sendJson(ws, { type: "joined", code, playerId });
-      startMatch(room);
+      sendJson(ws, { type: "welcome", playerId });
+      broadcastRoomState(room);
+      return;
+    }
+
+    if (msg.type === "switch_team" && currentRoom && currentRoom.status !== "playing") {
+      const me = currentRoom.players.find((p) => p.id === playerId);
+      if (!me) return;
+      const requested = msg.team === "A" || msg.team === "B" ? msg.team : (me.team === "A" ? "B" : "A");
+      me.team = requested;
+      broadcastRoomState(currentRoom);
+      return;
+    }
+
+    if (msg.type === "update_settings" && currentRoom && currentRoom.hostId === playerId && currentRoom.status !== "playing") {
+      if ([30, 60, 120, 180].includes(Number(msg.durationSec))) {
+        currentRoom.durationSec = Number(msg.durationSec);
+        currentRoom.remaining = currentRoom.durationSec;
+      }
+      if ([1, 2, 3, 4].includes(Number(msg.level))) {
+        currentRoom.level = Number(msg.level);
+      }
+      broadcastRoomState(currentRoom);
+      return;
+    }
+
+    if ((msg.type === "start_match" || msg.type === "rematch") && currentRoom && currentRoom.hostId === playerId) {
+      if (currentRoom.players.length < 1) return;
+      startMatch(currentRoom);
       return;
     }
 
@@ -152,37 +204,25 @@ wss.on("connection", (ws) => {
       const me = currentRoom.players.find((p) => p.id === playerId);
       if (!me) return;
       me.goals += 1;
-      const [p1, p2] = currentRoom.players;
-      broadcast(currentRoom, {
-        type: "score_update",
-        p1: p1 ? { id: p1.id, name: p1.name, goals: p1.goals } : null,
-        p2: p2 ? { id: p2.id, name: p2.name, goals: p2.goals } : null
-      });
-      return;
-    }
-
-    if (msg.type === "rematch" && currentRoom && currentRoom.players.length === 2) {
-      startMatch(currentRoom);
+      broadcastRoomState(currentRoom);
     }
   });
 
   ws.on("close", () => {
     if (!currentRoom) return;
-    if (currentRoom.timer) clearInterval(currentRoom.timer);
-    currentRoom.players = currentRoom.players.filter((p) => p.ws !== ws);
+    currentRoom.players = currentRoom.players.filter((p) => p.id !== playerId);
     if (currentRoom.players.length === 0) {
+      if (currentRoom.timer) clearInterval(currentRoom.timer);
       rooms.delete(currentRoom.code);
     } else {
-      broadcast(currentRoom, {
-        type: "opponent_left",
-        message: "Tu rival salió de la sala."
-      });
-      rooms.delete(currentRoom.code);
+      if (currentRoom.hostId === playerId) {
+        currentRoom.hostId = currentRoom.players[0].id;
+      }
+      broadcastRoomState(currentRoom);
     }
   });
 });
 
 server.listen(PORT, () => {
-  console.log(`Futbolito 1 vs 1 escuchando en puerto ${PORT}`);
+  console.log(`Futbolito Multijugador escuchando en puerto ${PORT}`);
 });
-

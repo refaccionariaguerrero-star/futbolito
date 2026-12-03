@@ -9,10 +9,10 @@ import kotlin.random.Random
  * Modos de juego de Futbolito.
  */
 enum class GameMode(val title: String, val subtitle: String) {
-    TIME_ATTACK("Contrarreloj", "Máximo de goles en 60s"),
-    TOURNAMENT("Niveles", "4 canchas progresivas"),
-    BACK_AND_FORTH("Ida y Vuelta", "Alterna ambas porterías"),
-    VERSUS("1 vs 1 Sala", "Duelo en vivo por código")
+    TIME_ATTACK("60 seg", "Máximo de goles"),
+    TOURNAMENT("Niveles", "1 – 4"),
+    BACK_AND_FORTH("Ida / Vuelta", "2 metas"),
+    VERSUS("Equipos", "Local / En Línea")
 }
 
 /**

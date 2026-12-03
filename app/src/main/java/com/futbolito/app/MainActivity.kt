@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
@@ -65,11 +66,11 @@ import androidx.compose.material.icons.rounded.SportsSoccer
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -90,6 +91,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -107,6 +109,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -114,14 +117,15 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.futbolito.app.audio.FutbolitoSoundEngine
 import com.futbolito.app.data.FutbolitoPreferences
-import com.futbolito.app.game.BallState
 import com.futbolito.app.game.BonusStar
 import com.futbolito.app.game.FutbolitoEngine
 import com.futbolito.app.game.GameMode
 import com.futbolito.app.game.PitchLevel
 import com.futbolito.app.game.TargetGoal
+import com.futbolito.app.network.DiscoveredLocalRoom
+import com.futbolito.app.network.LocalLanMatchEngine
 import com.futbolito.app.network.MatchRoomClient
-import com.futbolito.app.network.VersusSnapshot
+import com.futbolito.app.network.TeamRoomSnapshot
 import com.futbolito.app.ui.components.GoalConfettiOverlay
 import com.futbolito.app.ui.theme.FutbolitoTheme
 import com.futbolito.app.ui.theme.LocalFutbolitoPalette
@@ -146,7 +150,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AppScreen { MENU, VERSUS_LOBBY, GAME }
+private enum class AppScreen { MENU, TEAM_LOBBY, GAME }
 
 @Composable
 fun FutbolitoApp() {
@@ -171,20 +175,45 @@ fun FutbolitoApp() {
     var selectedMode by remember { mutableStateOf(GameMode.TIME_ATTACK) }
     var selectedLevel by remember { mutableStateOf(PitchLevel.CLASSIC) }
 
-    // Estado 1 vs 1 WebSocket
-    var versusState by remember { mutableStateOf(VersusSnapshot()) }
-    val roomClient = remember {
+    // Estado unificado de Sala Multijugador (Local LAN sin internet + En Línea Render)
+    var roomState by remember { mutableStateOf(TeamRoomSnapshot()) }
+    var discoveredLanRooms by remember { mutableStateOf<List<DiscoveredLocalRoom>>(emptyList()) }
+
+    val onlineClient = remember {
         MatchRoomClient { newState ->
-            versusState = newState
-            if (newState.status == "playing" && currentScreen != AppScreen.GAME) {
-                selectedMode = GameMode.VERSUS
-                selectedLevel = PitchLevel.fromNumber(newState.levelNumber)
-                currentScreen = AppScreen.GAME
+            if (!roomState.isLocal || newState.status != "idle") {
+                roomState = newState
+                if (newState.status == "playing" && currentScreen != AppScreen.GAME) {
+                    selectedMode = GameMode.VERSUS
+                    selectedLevel = PitchLevel.fromNumber(newState.levelNumber)
+                    currentScreen = AppScreen.GAME
+                }
             }
         }
     }
+
+    val lanEngine = remember {
+        LocalLanMatchEngine(
+            onStateChange = { newState ->
+                if (roomState.isLocal || newState.status != "idle") {
+                    roomState = newState
+                    if (newState.status == "playing" && currentScreen != AppScreen.GAME) {
+                        selectedMode = GameMode.VERSUS
+                        selectedLevel = PitchLevel.fromNumber(newState.levelNumber)
+                        currentScreen = AppScreen.GAME
+                    }
+                }
+            },
+            onRoomsDiscovered = { discoveredLanRooms = it }
+        )
+    }
+
     DisposableEffect(Unit) {
-        onDispose { roomClient.disconnect() }
+        onDispose {
+            onlineClient.disconnect()
+            lanEngine.stopDiscovery()
+            lanEngine.stopAll()
+        }
     }
 
     // Selector de escudo desde galería del teléfono
@@ -195,7 +224,7 @@ fun FutbolitoApp() {
             val saved = prefs.saveCustomLogo(uri)
             if (saved != null) {
                 customLogoBitmap = saved
-                Toast.makeText(context, "Escudo guardado correctamente", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Escudo guardado", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(context, "No se pudo cargar esa imagen", Toast.LENGTH_SHORT).show()
             }
@@ -210,9 +239,7 @@ fun FutbolitoApp() {
 
     LaunchedEffect(Unit) {
         val res = GitHubUpdater.checkForUpdate()
-        if (res is UpdateCheckResult.Available) {
-            availableUpdate = res.info
-        }
+        if (res is UpdateCheckResult.Available) availableUpdate = res.info
     }
 
     fun triggerHaptic(strength: Float = 0.5f) {
@@ -236,6 +263,9 @@ fun FutbolitoApp() {
         }
     }
 
+    fun directApkUrl(): String =
+        "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest/download/Futbolito.apk"
+
     fun shareText(message: String, title: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -244,17 +274,24 @@ fun FutbolitoApp() {
         context.startActivity(Intent.createChooser(intent, title))
     }
 
-    fun directApkUrl(): String =
-        "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest/download/Futbolito.apk"
-
     fun shareApp() {
-        val msg = "¡Prueba Futbolito para Android! El clásico laberinto de fútbol con balín inclinando tu celular, pon tu propio escudo y reta 1 vs 1.\nDescarga directa del APK:\n${directApkUrl()}"
+        val msg = "¡Prueba Futbolito para Android! Laberinto clásico de balín con tu escudo y partidas por equipos (Local o En Línea).\nDescarga directa:\n${directApkUrl()}"
         shareText(msg, "Compartir Futbolito")
     }
 
-    fun shareRoomInvite(code: String, durationSec: Int) {
-        val msg = "¡Te reto a un 1 vs 1 en Futbolito ($durationSec s)!\nEntra a la sala con el código: $code\nSi aún no tienes el juego, descarga directa aquí:\n${directApkUrl()}"
-        shareText(msg, "Invitar a sala 1 vs 1")
+    fun shareRoomInvite(code: String, isLocal: Boolean, durationSec: Int) {
+        val msg = if (isLocal) {
+            "¡Únete a mi sala LOCAL de Futbolito ($durationSec s)!\nConéctate al mismo Wi-Fi o Zona Wi-Fi y entra en Equipos → Local (IP: $code).\nDescarga directa:\n${directApkUrl()}"
+        } else {
+            "¡Únete a mi sala EN LÍNEA de Futbolito ($durationSec s)!\nEntra a Equipos → En Línea con el código: $code\nDescarga directa:\n${directApkUrl()}"
+        }
+        shareText(msg, "Invitar a sala Futbolito")
+    }
+
+    fun leaveAnyRoom() {
+        onlineClient.disconnect()
+        lanEngine.stopAll()
+        roomState = TeamRoomSnapshot()
     }
 
     fun checkUpdatesManually() {
@@ -289,16 +326,22 @@ fun FutbolitoApp() {
             }
         }
 
+        val bgBrush = if (nightMode) {
+            Brush.verticalGradient(listOf(Color(0xFF151E32), Color(0xFF0B101B)))
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFEDF2F8)))
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(palette.background)
+                .background(bgBrush)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
             when (currentScreen) {
                 AppScreen.MENU -> {
-                    MainMenuScreen(
+                    MinimalistMenuScreen(
                         selectedMode = selectedMode,
                         selectedLevel = selectedLevel,
                         teamColorIdx = teamColorIdx,
@@ -326,13 +369,13 @@ fun FutbolitoApp() {
                         onSelectMode = { mode ->
                             selectedMode = mode
                             if (mode == GameMode.VERSUS) {
-                                currentScreen = AppScreen.VERSUS_LOBBY
+                                currentScreen = AppScreen.TEAM_LOBBY
                             }
                         },
                         onSelectLevel = { selectedLevel = it },
                         onPlay = {
                             if (selectedMode == GameMode.VERSUS) {
-                                currentScreen = AppScreen.VERSUS_LOBBY
+                                currentScreen = AppScreen.TEAM_LOBBY
                             } else {
                                 currentScreen = AppScreen.GAME
                             }
@@ -351,24 +394,54 @@ fun FutbolitoApp() {
                     )
                 }
 
-                AppScreen.VERSUS_LOBBY -> {
-                    VersusLobbyScreen(
+                AppScreen.TEAM_LOBBY -> {
+                    DisposableEffect(Unit) {
+                        lanEngine.startDiscovery()
+                        onDispose { lanEngine.stopDiscovery() }
+                    }
+                    TeamLobbyScreen(
                         prefs = prefs,
-                        versusState = versusState,
+                        roomState = roomState,
+                        discoveredRooms = discoveredLanRooms,
                         accentColor = teamColor.primary,
                         onBack = {
-                            roomClient.disconnect()
+                            leaveAnyRoom()
                             currentScreen = AppScreen.MENU
                         },
-                        onCreateRoom = { name, durationSec, level ->
+                        onCreateLocal = { name, dur, lvl ->
                             prefs.playerName = name
-                            roomClient.createRoom(prefs.matchServerUrl, name, durationSec, level.number)
+                            onlineClient.disconnect()
+                            lanEngine.createLocalRoom(name, dur, lvl.number)
                         },
-                        onJoinRoom = { name, code ->
+                        onJoinLocal = { name, ip, port ->
                             prefs.playerName = name
-                            roomClient.joinRoom(prefs.matchServerUrl, code, name)
+                            onlineClient.disconnect()
+                            lanEngine.joinLocalRoom(ip, name, port)
                         },
-                        onInviteCode = { code, dur -> shareRoomInvite(code, dur) },
+                        onCreateOnline = { name, dur, lvl ->
+                            prefs.playerName = name
+                            lanEngine.stopAll()
+                            onlineClient.createRoom(prefs.matchServerUrl, name, dur, lvl.number)
+                        },
+                        onJoinOnline = { name, code ->
+                            prefs.playerName = name
+                            lanEngine.stopAll()
+                            onlineClient.joinRoom(prefs.matchServerUrl, code, name)
+                        },
+                        onSwitchTeam = { t ->
+                            if (roomState.isLocal) lanEngine.switchTeam(t) else onlineClient.switchTeam(t)
+                        },
+                        onUpdateDuration = { dur ->
+                            if (roomState.isLocal) {
+                                lanEngine.updateHostSettings(dur, roomState.levelNumber)
+                            } else {
+                                onlineClient.updateSettings(dur, roomState.levelNumber)
+                            }
+                        },
+                        onStartMatch = {
+                            if (roomState.isLocal) lanEngine.startMatch() else onlineClient.startMatch()
+                        },
+                        onInvite = { shareRoomInvite(roomState.roomCode, roomState.isLocal, roomState.durationSec) },
                         onSaveServerUrl = { prefs.matchServerUrl = it }
                     )
                 }
@@ -383,17 +456,21 @@ fun FutbolitoApp() {
                         soundEnabled = soundEnabled,
                         soundEngine = soundEngine,
                         prefs = prefs,
-                        versusState = versusState,
-                        onVersusGoal = { roomClient.sendGoal() },
-                        onVersusRematch = { roomClient.requestRematch() },
+                        roomState = roomState,
+                        onTeamGoal = {
+                            if (roomState.isLocal) lanEngine.sendGoal() else onlineClient.sendGoal()
+                        },
+                        onTeamRematch = {
+                            if (roomState.isLocal) lanEngine.startMatch() else onlineClient.startMatch()
+                        },
                         onTriggerHaptic = { triggerHaptic(it) },
                         onShareResult = { summary ->
                             shareText("$summary\nDescarga directa de Futbolito:\n${directApkUrl()}", "Compartir resultado")
                         },
                         onBack = {
                             if (selectedMode == GameMode.VERSUS) {
-                                roomClient.disconnect()
-                                currentScreen = AppScreen.VERSUS_LOBBY
+                                leaveAnyRoom()
+                                currentScreen = AppScreen.TEAM_LOBBY
                             } else {
                                 currentScreen = AppScreen.MENU
                             }
@@ -440,8 +517,14 @@ fun FutbolitoApp() {
     }
 }
 
+/**
+ * Menú principal moderno y minimalista:
+ * - Cápsula superior de íconos (ASMR, Vibración, Día/Noche) + Compartir.
+ * - Medallón protagonista del escudo con acceso directo a galería + 6 puntos de color.
+ * - 4 tarjetas limpias con iconografía clara + barra segmentada de dificultad + botón JUGAR.
+ */
 @Composable
-private fun MainMenuScreen(
+private fun MinimalistMenuScreen(
     selectedMode: GameMode,
     selectedLevel: PitchLevel,
     teamColorIdx: Int,
@@ -470,294 +553,318 @@ private fun MainMenuScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Barra superior: Compartir + Estadio Día/Noche
+        // 1. Barra superior minimalista: Compartir (izq) + Cápsula de íconos (der)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SmallIconCard(icon = Icons.Rounded.Share, tint = accent, desc = "Compartir Futbolito", onClick = onShareApp)
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Futbolito", fontSize = 22.sp, fontWeight = FontWeight.Black, color = palette.textPrimary)
-                Text("Laberinto clásico de balín", fontSize = 11.sp, color = palette.textMuted)
-            }
-            SmallIconCard(
-                icon = if (nightMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                tint = if (nightMode) Color(0xFFFBBF24) else accent,
-                desc = "Modo Día/Noche",
-                onClick = onToggleNight
+            CircleIconButton(
+                icon = Icons.Rounded.Share,
+                tint = accent,
+                desc = "Compartir Futbolito",
+                onClick = onShareApp
             )
+
+            Surface(
+                shape = CircleShape,
+                color = palette.surfaceCard.copy(alpha = if (nightMode) 0.72f else 0.92f),
+                border = BorderStroke(1.dp, palette.cardBorder),
+                shadowElevation = 2.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PillIconAction(
+                        icon = if (soundEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                        tint = if (soundEnabled) accent else palette.textMuted,
+                        alpha = if (soundEnabled) 1f else 0.55f,
+                        desc = "Sonido ASMR",
+                        onClick = onToggleSound
+                    )
+                    PillIconAction(
+                        icon = Icons.Rounded.Vibration,
+                        tint = if (hapticsEnabled) accent else palette.textMuted,
+                        alpha = if (hapticsEnabled) 1f else 0.55f,
+                        desc = "Vibración",
+                        onClick = onToggleHaptics
+                    )
+                    PillIconAction(
+                        icon = if (nightMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                        tint = if (nightMode) Color(0xFFFBBF24) else accent,
+                        alpha = 1f,
+                        desc = "Día / Noche",
+                        onClick = onToggleNight
+                    )
+                }
+            }
         }
 
-        // Tarjeta de personalización: Escudo desde galería + Color de tu equipo
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = palette.surfaceCard,
-            border = BorderStroke(1.dp, palette.cardBorder),
-            shadowElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth()
+        // 2. Hero central: Medallón del Escudo + Título + 6 puntos de color
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(94.dp)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.06f))
+                            )
+                        )
+                        .border(2.dp, accent, CircleShape)
+                        .clickable { onPickLogo() }
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(58.dp)
-                            .clip(CircleShape)
-                            .background(accent.copy(alpha = 0.14f))
-                            .border(2.dp, accent, CircleShape)
-                            .clickable { onPickLogo() }
-                    ) {
-                        if (customLogo != null) {
-                            Image(
-                                bitmap = customLogo.asImageBitmap(),
-                                contentDescription = "Tu escudo",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Shield,
-                                contentDescription = null,
-                                tint = accent,
-                                modifier = Modifier.size(30.dp)
-                            )
-                        }
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Tu Escudo en la Cancha",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = if (customLogo != null) "Escudo personalizado activo" else "Sube el logo de tu equipo desde galería",
-                            fontSize = 11.sp,
-                            color = palette.textMuted
-                        )
-                    }
-
                     if (customLogo != null) {
-                        SmallIconCard(
-                            icon = Icons.Rounded.Close,
-                            tint = palette.textMuted,
-                            desc = "Quitar escudo",
-                            onClick = onClearLogo
+                        Image(
+                            bitmap = customLogo.asImageBitmap(),
+                            contentDescription = "Tu escudo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().padding(3.dp).clip(CircleShape)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = "Subir escudo",
+                            tint = accent,
+                            modifier = Modifier.size(44.dp)
                         )
                     }
                 }
 
-                OutlinedButton(
+                // Botón flotante para galería (abajo-derecha)
+                Surface(
                     onClick = onPickLogo,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
-                    contentPadding = PaddingValues(vertical = 9.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    shape = CircleShape,
+                    color = accent,
+                    border = BorderStroke(2.dp, palette.background),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(32.dp)
                 ) {
-                    Icon(Icons.Rounded.AddPhotoAlternate, null, tint = accent, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddPhotoAlternate,
+                            contentDescription = "Elegir escudo",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Botón discreto para quitar escudo (arriba-derecha, solo si ya subió uno)
+                if (customLogo != null) {
+                    Surface(
+                        onClick = onClearLogo,
+                        shape = CircleShape,
+                        color = palette.surfaceCard,
+                        border = BorderStroke(1.dp, palette.cardBorder),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(24.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Quitar escudo",
+                                tint = palette.textMuted,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "FUTBOLITO",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 3.sp,
+                color = palette.textPrimary
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TeamColorOptions.forEachIndexed { idx, opt ->
+                    val isSel = idx == teamColorIdx
+                    Box(
+                        modifier = Modifier
+                            .size(if (isSel) 26.dp else 20.dp)
+                            .clip(CircleShape)
+                            .background(opt.primary)
+                            .border(
+                                width = if (isSel) 2.5.dp else 1.dp,
+                                color = if (isSel) palette.textPrimary else Color.Black.copy(alpha = 0.2f),
+                                shape = CircleShape
+                            )
+                            .clickable { onSelectColor(idx) }
+                    )
+                }
+            }
+        }
+
+        // 3. Cuatro tarjetas minimalistas de modo (ícono grande + 1 palabra + micro-dato)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MinimalModeCard(
+                    title = GameMode.TIME_ATTACK.title,
+                    meta = if (bestTimeAttack > 0) "★ $bestTimeAttack" else "1 min",
+                    icon = Icons.Rounded.Timer,
+                    selected = selectedMode == GameMode.TIME_ATTACK,
+                    accent = accent,
+                    onClick = { onSelectMode(GameMode.TIME_ATTACK) },
+                    modifier = Modifier.weight(1f)
+                )
+                MinimalModeCard(
+                    title = GameMode.TOURNAMENT.title,
+                    meta = "1 – 4",
+                    icon = Icons.Rounded.EmojiEvents,
+                    selected = selectedMode == GameMode.TOURNAMENT,
+                    accent = accent,
+                    onClick = { onSelectMode(GameMode.TOURNAMENT) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MinimalModeCard(
+                    title = GameMode.BACK_AND_FORTH.title,
+                    meta = if (bestBackAndForth > 0) "★ $bestBackAndForth" else "2 metas",
+                    icon = Icons.Rounded.SwapVert,
+                    selected = selectedMode == GameMode.BACK_AND_FORTH,
+                    accent = accent,
+                    onClick = { onSelectMode(GameMode.BACK_AND_FORTH) },
+                    modifier = Modifier.weight(1f)
+                )
+                MinimalModeCard(
+                    title = GameMode.VERSUS.title,
+                    meta = "Local · Online",
+                    icon = Icons.Rounded.Groups,
+                    selected = selectedMode == GameMode.VERSUS,
+                    accent = accent,
+                    onClick = { onSelectMode(GameMode.VERSUS) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // 4. Barra segmentada única de dificultad
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = palette.surfaceCard.copy(alpha = if (nightMode) 0.65f else 0.9f),
+            border = BorderStroke(1.dp, palette.cardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PitchLevel.entries.forEach { lvl ->
+                    val act = lvl == selectedLevel
+                    Surface(
+                        onClick = { onSelectLevel(lvl) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (act) accent else Color.Transparent,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = lvl.label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (act) Color.White else palette.textMuted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. Botón principal JUGAR + pie limpio
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onPlay,
+                shape = RoundedCornerShape(20.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
+                contentPadding = PaddingValues(vertical = 16.dp),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("JUGAR", fontSize = 16.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("v${BuildConfig.VERSION_NAME}", fontSize = 11.sp, color = palette.textMuted)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !checkingUpdate) { onCheckUpdate() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    if (checkingUpdate) {
+                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = accent)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, null, tint = accent, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (customLogo != null) "Cambiar escudo desde galería" else "Elegir escudo desde galería",
-                        fontSize = 13.sp,
+                        text = if (checkingUpdate) "Buscando..." else "Actualizar",
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = accent
                     )
                 }
-
-                // Selector rápido de color del equipo
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Color del equipo:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textMuted)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TeamColorOptions.forEachIndexed { idx, opt ->
-                            val isSel = idx == teamColorIdx
-                            Box(
-                                modifier = Modifier
-                                    .size(if (isSel) 26.dp else 22.dp)
-                                    .clip(CircleShape)
-                                    .background(opt.primary)
-                                    .border(
-                                        width = if (isSel) 2.5.dp else 1.dp,
-                                        color = if (isSel) palette.textPrimary else Color.Black.copy(alpha = 0.2f),
-                                        shape = CircleShape
-                                    )
-                                    .clickable { onSelectColor(idx) }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Selector de los 4 modos de juego
-        Text(
-            text = "MODO DE JUEGO",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.8.sp,
-            color = palette.textMuted,
-            modifier = Modifier.padding(horizontal = 4.dp)
-        )
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ModeCard(
-                mode = GameMode.TIME_ATTACK,
-                icon = Icons.Rounded.Timer,
-                meta = if (bestTimeAttack > 0) "Récord: $bestTimeAttack goles" else "60 segundos",
-                selected = selectedMode == GameMode.TIME_ATTACK,
-                accent = accent,
-                onClick = { onSelectMode(GameMode.TIME_ATTACK) },
-                modifier = Modifier.weight(1f)
-            )
-            ModeCard(
-                mode = GameMode.TOURNAMENT,
-                icon = Icons.Rounded.EmojiEvents,
-                meta = "4 canchas",
-                selected = selectedMode == GameMode.TOURNAMENT,
-                accent = accent,
-                onClick = { onSelectMode(GameMode.TOURNAMENT) },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ModeCard(
-                mode = GameMode.BACK_AND_FORTH,
-                icon = Icons.Rounded.SwapVert,
-                meta = if (bestBackAndForth > 0) "Récord: $bestBackAndForth goles" else "2 porterías",
-                selected = selectedMode == GameMode.BACK_AND_FORTH,
-                accent = accent,
-                onClick = { onSelectMode(GameMode.BACK_AND_FORTH) },
-                modifier = Modifier.weight(1f)
-            )
-            ModeCard(
-                mode = GameMode.VERSUS,
-                icon = Icons.Rounded.Groups,
-                meta = "Invita con código",
-                selected = selectedMode == GameMode.VERSUS,
-                accent = accent,
-                onClick = { onSelectMode(GameMode.VERSUS) },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // Selector de dificultad de cancha
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            PitchLevel.entries.forEach { lvl ->
-                val active = lvl == selectedLevel
-                Surface(
-                    onClick = { onSelectLevel(lvl) },
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (active) accent else palette.surfaceCard,
-                    border = BorderStroke(1.dp, if (active) accent else palette.cardBorder),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = lvl.label,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (active) Color.White else palette.textPrimary,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(vertical = 9.dp)
-                    )
-                }
-            }
-        }
-
-        // Botón Jugar ahora
-        Button(
-            onClick = onPlay,
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
-            contentPadding = PaddingValues(vertical = 15.dp),
-            elevation = ButtonDefaults.buttonElevation(defaultElevation = 5.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Jugar ahora", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-        }
-
-        // Sonido ASMR + Vibración
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ToggleChipCard(
-                icon = if (soundEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                label = if (soundEnabled) "ASMR: Sí" else "ASMR: No",
-                active = soundEnabled,
-                accent = accent,
-                onClick = onToggleSound,
-                modifier = Modifier.weight(1f)
-            )
-            ToggleChipCard(
-                icon = Icons.Rounded.Vibration,
-                label = if (hapticsEnabled) "Vibrar: Sí" else "Vibrar: No",
-                active = hapticsEnabled,
-                accent = accent,
-                onClick = onToggleHaptics,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        HorizontalDivider(color = palette.cardBorder)
-
-        // Pie de versión + actualización GitHub
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("v${BuildConfig.VERSION_NAME}", fontSize = 12.sp, color = palette.textMuted)
-            TextButton(onClick = onCheckUpdate, enabled = !checkingUpdate) {
-                if (checkingUpdate) {
-                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = accent)
-                } else {
-                    Icon(Icons.Rounded.Refresh, null, tint = accent, modifier = Modifier.size(17.dp))
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (checkingUpdate) "Buscando..." else "Buscar actualización",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = accent
-                )
             }
         }
     }
 }
 
+/**
+ * Lobby Multijugador por Equipos (1v1, 2v2, 3v3 o los que quieran):
+ * - Pestaña 📡 Local (sin internet, auto-detección Wi-Fi/Hotspot + IP manual)
+ * - Pestaña 🌐 En Línea (Wi-Fi / Datos móviles con código GOL-XXX vía Render)
+ */
 @Composable
-private fun VersusLobbyScreen(
+private fun TeamLobbyScreen(
     prefs: FutbolitoPreferences,
-    versusState: VersusSnapshot,
+    roomState: TeamRoomSnapshot,
+    discoveredRooms: List<DiscoveredLocalRoom>,
     accentColor: Color,
     onBack: () -> Unit,
-    onCreateRoom: (name: String, durationSec: Int, level: PitchLevel) -> Unit,
-    onJoinRoom: (name: String, code: String) -> Unit,
-    onInviteCode: (code: String, durationSec: Int) -> Unit,
+    onCreateLocal: (name: String, durationSec: Int, level: PitchLevel) -> Unit,
+    onJoinLocal: (name: String, ip: String, port: Int) -> Unit,
+    onCreateOnline: (name: String, durationSec: Int, level: PitchLevel) -> Unit,
+    onJoinOnline: (name: String, code: String) -> Unit,
+    onSwitchTeam: (String) -> Unit,
+    onUpdateDuration: (Int) -> Unit,
+    onStartMatch: () -> Unit,
+    onInvite: () -> Unit,
     onSaveServerUrl: (String) -> Unit
 ) {
     val palette = LocalFutbolitoPalette.current
+    var isLocalTab by remember { mutableStateOf(true) }
     var playerName by remember { mutableStateOf(prefs.playerName) }
-    var joinCode by remember { mutableStateOf("") }
+    var joinInput by remember { mutableStateOf("") }
     var selectedDuration by remember { mutableIntStateOf(60) }
     var selectedLevel by remember { mutableStateOf(PitchLevel.CLASSIC) }
     var serverUrl by remember { mutableStateOf(prefs.matchServerUrl) }
-    var showServerConfig by remember { mutableStateOf(false) }
+    var showServerField by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -766,65 +873,154 @@ private fun VersusLobbyScreen(
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Barra superior
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            SmallIconCard(Icons.AutoMirrored.Rounded.ArrowBack, palette.textPrimary, "Volver", onBack)
-            Text("Sala 1 vs 1", fontSize = 20.sp, fontWeight = FontWeight.Black, color = palette.textPrimary)
-            Spacer(Modifier.size(44.dp))
-        }
-
-        if (versusState.status == "waiting") {
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = palette.surfaceCard,
-                border = BorderStroke(1.5.dp, accentColor),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("Sala creada · Esperando rival", fontSize = 13.sp, color = palette.textMuted)
+            CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, palette.textPrimary, "Volver", onBack)
+            if (roomState.status == "waiting") {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = versusState.roomCode,
-                        fontSize = 34.sp,
+                        text = if (roomState.isLocal) "IP LOCAL" else "CÓDIGO DE SALA",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textMuted
+                    )
+                    Text(
+                        text = roomState.roomCode,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 3.sp,
+                        letterSpacing = 1.5.sp,
                         color = accentColor
                     )
-                    Text(
-                        text = "Reto de ${versusState.remainingSeconds} segundos",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary
-                    )
-                    CircularProgressIndicator(color = accentColor, modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
-                    Button(
-                        onClick = { onInviteCode(versusState.roomCode, versusState.remainingSeconds) },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                        modifier = Modifier.fillMaxWidth()
+                }
+                CircleIconButton(Icons.Rounded.Share, accentColor, "Invitar", onInvite)
+            } else {
+                Text("Equipos", fontSize = 20.sp, fontWeight = FontWeight.Black, color = palette.textPrimary)
+                Spacer(Modifier.size(42.dp))
+            }
+        }
+
+        if (roomState.status == "waiting") {
+            // Selector de tiempo (editable por el anfitrión antes de empezar)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.surfaceCard,
+                border = BorderStroke(1.dp, palette.cardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(30 to "30 s", 60 to "1 min", 120 to "2 min", 180 to "3 min").forEach { (sec, lbl) ->
+                        val act = roomState.durationSec == sec
+                        Surface(
+                            onClick = { if (roomState.isHost) onUpdateDuration(sec) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (act) accentColor else Color.Transparent,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = lbl,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (act) Color.White else palette.textMuted,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Dos equipos lado a lado (toca cualquiera para cambiarte)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TeamRosterCard(
+                    title = "EQUIPO A",
+                    color = Color(0xFFEF4444),
+                    players = roomState.teamAPlayers,
+                    isMyTeam = roomState.myTeam == "A",
+                    onSelect = { onSwitchTeam("A") },
+                    modifier = Modifier.weight(1f)
+                )
+                TeamRosterCard(
+                    title = "EQUIPO B",
+                    color = Color(0xFF0EA5E9),
+                    players = roomState.teamBPlayers,
+                    isMyTeam = roomState.myTeam == "B",
+                    onSelect = { onSwitchTeam("B") },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (roomState.isHost) {
+                Button(
+                    onClick = onStartMatch,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                    contentPadding = PaddingValues(vertical = 15.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("INICIAR PARTIDO", color = Color.White, fontWeight = FontWeight.Black, fontSize = 15.sp)
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.surfaceCard,
+                    border = BorderStroke(1.dp, palette.cardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Rounded.Share, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Invitar rival por WhatsApp", color = Color.White, fontWeight = FontWeight.Bold)
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = accentColor)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Esperando al anfitrión...", fontSize = 13.sp, color = palette.textMuted)
                     }
                 }
             }
         } else {
+            // Selector Local (sin internet) vs En Línea (internet)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.surfaceCard,
+                border = BorderStroke(1.dp, palette.cardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ModeSegmentBtn(
+                        icon = Icons.Rounded.Wifi,
+                        label = "Local (Sin datos)",
+                        active = isLocalTab,
+                        accent = accentColor,
+                        onClick = { isLocalTab = true; joinInput = "" },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ModeSegmentBtn(
+                        icon = Icons.Rounded.Public,
+                        label = "En Línea",
+                        active = !isLocalTab,
+                        accent = accentColor,
+                        onClick = { isLocalTab = false; joinInput = "" },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
             OutlinedTextField(
                 value = playerName,
                 onValueChange = { playerName = it.take(18) },
                 label = { Text("Tu nombre") },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Crear Sala
+            // Crear Sala (Local o En Línea)
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = palette.surfaceCard,
@@ -832,14 +1028,12 @@ private fun VersusLobbyScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Crear nueva sala", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Text("Tiempo del reto:", fontSize = 12.sp, color = palette.textMuted)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(30 to "30 s", 60 to "1 min", 120 to "2 min", 180 to "3 min").forEach { (sec, lbl) ->
                             val act = selectedDuration == sec
                             Surface(
                                 onClick = { selectedDuration = sec },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 color = if (act) accentColor else palette.background,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -847,7 +1041,7 @@ private fun VersusLobbyScreen(
                                     text = lbl,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (act) Color.White else palette.textPrimary,
+                                    color = if (act) Color.White else palette.textMuted,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(vertical = 8.dp)
                                 )
@@ -855,7 +1049,6 @@ private fun VersusLobbyScreen(
                         }
                     }
 
-                    Text("Cancha:", fontSize = 12.sp, color = palette.textMuted)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PitchLevel.entries.forEach { lvl ->
                             val act = selectedLevel == lvl
@@ -869,7 +1062,7 @@ private fun VersusLobbyScreen(
                                     text = lvl.label,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (act) Color.White else palette.textPrimary,
+                                    color = if (act) Color.White else palette.textMuted,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(vertical = 7.dp)
                                 )
@@ -878,14 +1071,20 @@ private fun VersusLobbyScreen(
                     }
 
                     Button(
-                        onClick = { onCreateRoom(playerName, selectedDuration, selectedLevel) },
-                        enabled = versusState.status != "connecting",
+                        onClick = {
+                            if (isLocalTab) {
+                                onCreateLocal(playerName, selectedDuration, selectedLevel)
+                            } else {
+                                onCreateOnline(playerName, selectedDuration, selectedLevel)
+                            }
+                        },
+                        enabled = roomState.status != "connecting",
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (versusState.status == "connecting") "Conectando..." else "Crear Sala",
+                            text = if (roomState.status == "connecting") "Conectando..." else if (isLocalTab) "Crear Sala Local" else "Crear Sala En Línea",
                             color = Color.White,
                             fontWeight = FontWeight.Bold
                         )
@@ -894,60 +1093,116 @@ private fun VersusLobbyScreen(
             }
 
             // Unirse a Sala
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = palette.surfaceCard,
-                border = BorderStroke(1.dp, palette.cardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Unirse con código", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            if (isLocalTab) {
+                // Salas locales descubiertas automáticamente
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surfaceCard,
+                    border = BorderStroke(1.dp, palette.cardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Salas cercanas (Wi-Fi / Hotspot)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        if (discoveredRooms.isEmpty()) {
+                            Text(
+                                text = "Buscando salas en tu red local...",
+                                fontSize = 12.sp,
+                                color = palette.textMuted
+                            )
+                        } else {
+                            discoveredRooms.forEach { room ->
+                                OutlinedButton(
+                                    onClick = { onJoinLocal(playerName, room.hostIp, room.port) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.5.dp, accentColor),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Unirse a ${room.hostName} (${room.playerCount} jug · ${room.durationSec}s)",
+                                        color = accentColor,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = joinInput,
+                            onValueChange = { joinInput = it.take(20) },
+                            label = { Text("O ingresa IP local (ej. 192.168.1.45)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (joinInput.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = { onJoinLocal(playerName, joinInput, LocalLanMatchEngine.TCP_PORT) },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, accentColor),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Conectar por IP", color = accentColor, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = palette.surfaceCard,
+                    border = BorderStroke(1.dp, palette.cardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = joinInput,
+                            onValueChange = { joinInput = it.uppercase().take(10) },
+                            label = { Text("Código de sala (ej. GOL-482)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedButton(
+                            onClick = { onJoinOnline(playerName, joinInput) },
+                            enabled = joinInput.isNotBlank() && roomState.status != "connecting",
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.5.dp, accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Entrar a la Sala", color = accentColor, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                TextButton(onClick = { showServerField = !showServerField }) {
+                    Text(
+                        text = if (showServerField) "Ocultar URL Render" else "URL servidor Render",
+                        fontSize = 11.sp,
+                        color = palette.textMuted
+                    )
+                }
+                if (showServerField) {
                     OutlinedTextField(
-                        value = joinCode,
-                        onValueChange = { joinCode = it.uppercase().take(10) },
-                        label = { Text("Código de sala (ej. GOL-482)") },
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it; onSaveServerUrl(it) },
+                        label = { Text("wss://...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedButton(
-                        onClick = { onJoinRoom(playerName, joinCode) },
-                        enabled = joinCode.isNotBlank() && versusState.status != "connecting",
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.5.dp, accentColor),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Entrar a la Sala", color = accentColor, fontWeight = FontWeight.Bold)
-                    }
                 }
             }
 
-            if (versusState.status == "error" && versusState.errorMessage.isNotBlank()) {
+            if (roomState.status == "error" && roomState.errorMessage.isNotBlank()) {
                 Text(
-                    text = versusState.errorMessage,
+                    text = roomState.errorMessage,
                     fontSize = 12.sp,
                     color = Color(0xFFEF4444),
                     fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            // Configuración de URL del servidor Render.com
-            TextButton(onClick = { showServerConfig = !showServerConfig }) {
-                Text(
-                    text = if (showServerConfig) "Ocultar servidor 1 vs 1" else "Configurar URL de servidor Render",
-                    fontSize = 12.sp,
-                    color = palette.textMuted
-                )
-            }
-            if (showServerConfig) {
-                OutlinedTextField(
-                    value = serverUrl,
-                    onValueChange = {
-                        serverUrl = it
-                        onSaveServerUrl(it)
-                    },
-                    label = { Text("URL WebSocket (wss://...)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -964,9 +1219,9 @@ private fun PitchGameScreen(
     soundEnabled: Boolean,
     soundEngine: FutbolitoSoundEngine,
     prefs: FutbolitoPreferences,
-    versusState: VersusSnapshot,
-    onVersusGoal: () -> Unit,
-    onVersusRematch: () -> Unit,
+    roomState: TeamRoomSnapshot,
+    onTeamGoal: () -> Unit,
+    onTeamRematch: () -> Unit,
     onTriggerHaptic: (Float) -> Unit,
     onShareResult: (String) -> Unit,
     onBack: () -> Unit
@@ -993,7 +1248,6 @@ private fun PitchGameScreen(
     var showBonusToast by remember { mutableStateOf(false) }
     var matchFinished by remember { mutableStateOf(false) }
 
-    // Lectura suavizada del acelerómetro + calibración de postura
     var rawTiltX by remember { mutableFloatStateOf(0f) }
     var rawTiltY by remember { mutableFloatStateOf(0f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
@@ -1006,7 +1260,6 @@ private fun PitchGameScreen(
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
-                // En orientación vertical: -event.values[0] inclina a la derecha, +event.values[1] inclina abajo
                 val nx = (-event.values[0] / 6.0f).coerceIn(-1f, 1f)
                 val ny = (event.values[1] / 6.0f).coerceIn(-1f, 1f)
                 rawTiltX = rawTiltX * 0.65f + nx * 0.35f
@@ -1033,18 +1286,16 @@ private fun PitchGameScreen(
         showGoalBanner = false
     }
 
-    // Sincronizar fin de partido en modo 1 vs 1
-    LaunchedEffect(versusState.status) {
-        if (mode == GameMode.VERSUS && versusState.status == "finished") {
+    LaunchedEffect(roomState.status) {
+        if (mode == GameMode.VERSUS && roomState.status == "finished") {
             matchFinished = true
             if (soundEnabled) soundEngine.playMatchEnd()
-        } else if (mode == GameMode.VERSUS && versusState.status == "playing") {
+        } else if (mode == GameMode.VERSUS && roomState.status == "playing") {
             matchFinished = false
             ball = FutbolitoEngine.initialBall(TargetGoal.TOP)
         }
     }
 
-    // Temporizador para modos individuales
     LaunchedEffect(mode, matchFinished) {
         if (mode == GameMode.VERSUS || matchFinished) return@LaunchedEffect
         while (!matchFinished) {
@@ -1062,7 +1313,6 @@ private fun PitchGameScreen(
         }
     }
 
-    // Bucle físico a ~60 FPS
     LaunchedEffect(mode, currentLevel, targetGoal, matchFinished) {
         var simTime = 0f
         var goalPauseFrames = 0
@@ -1070,16 +1320,13 @@ private fun PitchGameScreen(
             delay(16L)
             simTime += 0.016f
 
-            // Desvanecer chispa de impacto
             impactSpark = impactSpark?.let { (sx, sy, alpha) ->
                 if (alpha > 0.08f) Triple(sx, sy, alpha - 0.09f) else null
             }
 
             if (goalPauseFrames > 0) {
                 goalPauseFrames--
-                if (goalPauseFrames == 0) {
-                    showGoalBanner = false
-                }
+                if (goalPauseFrames == 0) showGoalBanner = false
                 continue
             }
 
@@ -1126,11 +1373,11 @@ private fun PitchGameScreen(
                 onTriggerHaptic(1.0f)
                 showGoalBanner = true
                 showBonusToast = false
-                goalPauseFrames = 42
+                goalPauseFrames = 40
 
                 when (mode) {
                     GameMode.VERSUS -> {
-                        onVersusGoal()
+                        onTeamGoal()
                         ball = FutbolitoEngine.initialBall(TargetGoal.TOP)
                         bonusStar = FutbolitoEngine.spawnBonusStar()
                     }
@@ -1173,22 +1420,23 @@ private fun PitchGameScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                SmallIconCard(Icons.AutoMirrored.Rounded.ArrowBack, palette.textPrimary, "Menú", onBack)
+                CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, palette.textPrimary, "Menú", onBack)
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (mode == GameMode.VERSUS) "1 vs 1 · ${versusState.roomCode}" else mode.title,
-                        fontSize = 17.sp,
+                        text = if (mode == GameMode.VERSUS) "EQUIPO ${roomState.myTeam}" else mode.title,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Black,
                         color = palette.textPrimary,
                         maxLines = 1
                     )
                     Text(
                         text = when {
-                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.TOP -> "Tira a portería SUPERIOR ↑"
-                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.BOTTOM -> "Tira a portería INFERIOR ↓"
-                            mode == GameMode.TOURNAMENT -> "${currentLevel.label} · Meta: 3 goles"
-                            else -> "Cancha ${currentLevel.label}"
+                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.TOP -> "Portería ↑"
+                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.BOTTOM -> "Portería ↓"
+                            mode == GameMode.TOURNAMENT -> "${currentLevel.label} · 3 goles"
+                            mode == GameMode.VERSUS -> if (roomState.isLocal) "Local" else roomState.roomCode
+                            else -> currentLevel.label
                         },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -1196,27 +1444,27 @@ private fun PitchGameScreen(
                     )
                 }
 
-                SmallIconCard(
+                CircleIconButton(
                     icon = Icons.Rounded.CenterFocusStrong,
                     tint = teamColor,
-                    desc = "Calibrar postura",
+                    desc = "Calibrar",
                     onClick = {
                         offsetX = rawTiltX
                         offsetY = rawTiltY
-                        Toast.makeText(context, "Inclinación calibrada", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Calibrado", Toast.LENGTH_SHORT).show()
                     }
                 )
             }
 
-            // Marcador superior
+            // Marcador compacto
             if (mode == GameMode.VERSUS) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ScoreBox(versusState.myName.uppercase(), versusState.myGoals.toString(), true, teamColor, Modifier.weight(1f))
-                    ScoreBox("TIEMPO", formatClock(versusState.remainingSeconds), false, teamColor, Modifier.weight(1f))
-                    ScoreBox(versusState.opponentName.uppercase(), versusState.opponentGoals.toString(), false, teamColor, Modifier.weight(1f))
+                    ScoreBox("EQ. A", roomState.goalsA.toString(), roomState.myTeam == "A", Color(0xFFEF4444), Modifier.weight(1f))
+                    ScoreBox("TIEMPO", formatClock(roomState.remainingSeconds), false, teamColor, Modifier.weight(1f))
+                    ScoreBox("EQ. B", roomState.goalsB.toString(), roomState.myTeam == "B", Color(0xFF0EA5E9), Modifier.weight(1f))
                 }
             } else {
                 Row(
@@ -1225,7 +1473,7 @@ private fun PitchGameScreen(
                 ) {
                     ScoreBox("GOLES", goals.toString(), true, teamColor, Modifier.weight(1f))
                     ScoreBox(
-                        label = if (mode == GameMode.TIME_ATTACK) "RESTANTE" else "TIEMPO",
+                        label = if (mode == GameMode.TIME_ATTACK) "TIEMPO" else "CRONO",
                         value = formatClock(if (mode == GameMode.TIME_ATTACK) remainingTime else elapsedSeconds),
                         highlight = showBonusToast,
                         accent = teamColor,
@@ -1245,11 +1493,9 @@ private fun PitchGameScreen(
                 }
             }
 
-            // Tablero físico de acrílico con acelerómetro (+ gesto táctil de respaldo)
+            // Cancha física de acrílico
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
@@ -1266,14 +1512,8 @@ private fun PitchGameScreen(
                             .clip(RoundedCornerShape(18.dp))
                             .pointerInput(Unit) {
                                 detectDragGestures(
-                                    onDragEnd = {
-                                        touchTiltX = 0f
-                                        touchTiltY = 0f
-                                    },
-                                    onDragCancel = {
-                                        touchTiltX = 0f
-                                        touchTiltY = 0f
-                                    },
+                                    onDragEnd = { touchTiltX = 0f; touchTiltY = 0f },
+                                    onDragCancel = { touchTiltX = 0f; touchTiltY = 0f },
                                     onDrag = { change, _ ->
                                         change.consume()
                                         val cx = size.width / 2f
@@ -1289,7 +1529,6 @@ private fun PitchGameScreen(
                         val padX = FutbolitoEngine.PAD * sx
                         val padY = FutbolitoEngine.PAD * sy
 
-                        // Franjas de césped
                         val stripes = 10
                         val sh = size.height / stripes
                         for (i in 0 until stripes) {
@@ -1300,7 +1539,6 @@ private fun PitchGameScreen(
                             )
                         }
 
-                        // Líneas de la cancha
                         val lineColor = Color.White.copy(alpha = if (palette.isNight) 0.45f else 0.78f)
                         drawRect(
                             color = lineColor,
@@ -1314,40 +1552,30 @@ private fun PitchGameScreen(
                             end = Offset(size.width - padX, size.height / 2f),
                             strokeWidth = 2f * sx
                         )
-                        val centerRadius = 42f * sx
                         drawCircle(
                             color = lineColor,
-                            radius = centerRadius,
+                            radius = 42f * sx,
                             center = Offset(size.width / 2f, size.height / 2f),
                             style = Stroke(width = 2f * sx)
                         )
 
-                        // Escudo personalizado del usuario en el círculo central
                         if (logoImageBitmap != null) {
                             val rLogo = 36f * sx
                             val cx = size.width / 2f
                             val cy = size.height / 2f
                             val clipCircle = Path().apply {
-                                addOval(
-                                    androidx.compose.ui.geometry.Rect(
-                                        cx - rLogo,
-                                        cy - rLogo,
-                                        cx + rLogo,
-                                        cy + rLogo
-                                    )
-                                )
+                                addOval(androidx.compose.ui.geometry.Rect(cx - rLogo, cy - rLogo, cx + rLogo, cy + rLogo))
                             }
                             clipPath(clipCircle) {
                                 drawImage(
                                     image = logoImageBitmap,
                                     dstOffset = IntOffset((cx - rLogo).roundToInt(), (cy - rLogo).roundToInt()),
                                     dstSize = IntSize((rLogo * 2f).roundToInt(), (rLogo * 2f).roundToInt()),
-                                    alpha = if (palette.isNight) 0.48f else 0.62f
+                                    alpha = if (palette.isNight) 0.50f else 0.65f
                                 )
                             }
                         }
 
-                        // Áreas de portería
                         drawRect(
                             color = lineColor,
                             topLeft = Offset((FutbolitoEngine.PITCH_W / 2f - 64f) * sx, padY),
@@ -1361,52 +1589,17 @@ private fun PitchGameScreen(
                             style = Stroke(width = 2f * sx)
                         )
 
-                        // Portería objetivo iluminada con el color de tu equipo
                         val goalW = (FutbolitoEngine.GOAL_RIGHT - FutbolitoEngine.GOAL_LEFT) * sx
                         val goalLeftPx = FutbolitoEngine.GOAL_LEFT * sx
-                        if (targetGoal == TargetGoal.TOP) {
-                            drawRect(
-                                color = teamColor.copy(alpha = 0.35f),
-                                topLeft = Offset(goalLeftPx, 2f * sy),
-                                size = Size(goalW, padY + 4f * sy)
-                            )
-                            drawRect(
-                                color = Color.White,
-                                topLeft = Offset(goalLeftPx, 2f * sy),
-                                size = Size(goalW, padY + 4f * sy),
-                                style = Stroke(width = 2.6f * sx)
-                            )
-                        } else {
-                            val topY = size.height - padY - 6f * sy
-                            drawRect(
-                                color = teamColor.copy(alpha = 0.35f),
-                                topLeft = Offset(goalLeftPx, topY),
-                                size = Size(goalW, padY + 4f * sy)
-                            )
-                            drawRect(
-                                color = Color.White,
-                                topLeft = Offset(goalLeftPx, topY),
-                                size = Size(goalW, padY + 4f * sy),
-                                style = Stroke(width = 2.6f * sx)
-                            )
-                        }
+                        val goalTopY = if (targetGoal == TargetGoal.TOP) 2f * sy else size.height - padY - 6f * sy
+                        drawRect(teamColor.copy(alpha = 0.35f), Offset(goalLeftPx, goalTopY), Size(goalW, padY + 4f * sy))
+                        drawRect(Color.White, Offset(goalLeftPx, goalTopY), Size(goalW, padY + 4f * sy), style = Stroke(2.6f * sx))
 
-                        // Zonas de falta (nivel Experto)
                         layout.traps.forEach { trap ->
-                            drawCircle(
-                                color = Color(0xFF0F172A).copy(alpha = 0.85f),
-                                radius = trap.r * sx,
-                                center = Offset(trap.x * sx, trap.y * sy)
-                            )
-                            drawCircle(
-                                color = Color(0xFFEF4444),
-                                radius = trap.r * sx,
-                                center = Offset(trap.x * sx, trap.y * sy),
-                                style = Stroke(width = 2f * sx)
-                            )
+                            drawCircle(Color(0xFF0F172A).copy(alpha = 0.85f), trap.r * sx, Offset(trap.x * sx, trap.y * sy))
+                            drawCircle(Color(0xFFEF4444), trap.r * sx, Offset(trap.x * sx, trap.y * sy), style = Stroke(2f * sx))
                         }
 
-                        // Estrella dorada de bono
                         bonusStar?.takeIf { it.active }?.let { star ->
                             val starPath = Path()
                             val cx = star.x * sx
@@ -1422,22 +1615,21 @@ private fun PitchGameScreen(
                             }
                             starPath.close()
                             drawPath(starPath, color = Color(0xFFFACC15))
-                            drawPath(starPath, color = Color.White, style = Stroke(width = 1.5f * sx))
+                            drawPath(starPath, color = Color.White, style = Stroke(1.5f * sx))
                         }
 
-                        // Paredes internas efecto acrílico transparente
                         layout.walls.forEach { w ->
                             drawRoundRect(
-                                color = Color.Black.copy(alpha = 0.20f),
-                                topLeft = Offset((w.x + 2f) * sx, (w.y + 3f) * sy),
-                                size = Size(w.w * sx, w.h * sy),
-                                cornerRadius = CornerRadius(4f * sx, 4f * sy)
+                                Color.Black.copy(alpha = 0.20f),
+                                Offset((w.x + 2f) * sx, (w.y + 3f) * sy),
+                                Size(w.w * sx, w.h * sy),
+                                CornerRadius(4f * sx, 4f * sy)
                             )
                             drawRoundRect(
                                 brush = Brush.verticalGradient(
-                                    colors = listOf(Color.White.copy(alpha = 0.90f), Color(0xFFCBD5E1).copy(alpha = 0.60f)),
-                                    startY = w.y * sy,
-                                    endY = (w.y + w.h) * sy
+                                    listOf(Color.White.copy(alpha = 0.90f), Color(0xFFCBD5E1).copy(alpha = 0.60f)),
+                                    w.y * sy,
+                                    (w.y + w.h) * sy
                                 ),
                                 topLeft = Offset(w.x * sx, w.y * sy),
                                 size = Size(w.w * sx, w.h * sy),
@@ -1445,7 +1637,6 @@ private fun PitchGameScreen(
                             )
                         }
 
-                        // Postes de acrílico
                         layout.pegs.forEach { p ->
                             val px = p.x * sx
                             val py = p.y * sy
@@ -1453,52 +1644,48 @@ private fun PitchGameScreen(
                             drawCircle(Color.Black.copy(alpha = 0.24f), pr, Offset(px + 2f * sx, py + 3f * sy))
                             drawCircle(
                                 brush = Brush.radialGradient(
-                                    colors = listOf(Color.White, Color(0xFFE2E8F0).copy(alpha = 0.72f), Color(0xFF94A3B8).copy(alpha = 0.5f)),
-                                    center = Offset(px - pr * 0.3f, py - pr * 0.3f),
-                                    radius = pr * 1.2f
+                                    listOf(Color.White, Color(0xFFE2E8F0).copy(alpha = 0.72f), Color(0xFF94A3B8).copy(alpha = 0.5f)),
+                                    Offset(px - pr * 0.3f, py - pr * 0.3f),
+                                    pr * 1.2f
                                 ),
                                 radius = pr,
                                 center = Offset(px, py)
                             )
                         }
 
-                        // Portero móvil (niveles Difícil y Experto)
                         if (layout.level.hasMovingKeeper) {
                             val kx = keeperX * sx
                             val ky = layout.keeperY * sy
                             val kr = 8.5f * sx
                             drawCircle(Color.Black.copy(alpha = 0.3f), kr, Offset(kx + 2f * sx, ky + 3f * sy))
                             drawCircle(teamColor, kr, Offset(kx, ky))
-                            drawCircle(Color.White, kr, Offset(kx, ky), style = Stroke(width = 2f * sx))
+                            drawCircle(Color.White, kr, Offset(kx, ky), style = Stroke(2f * sx))
                         }
 
-                        // Chispa sutil de impacto
                         impactSpark?.let { (ix, iy, alpha) ->
                             drawCircle(
                                 color = Color.White.copy(alpha = alpha * 0.75f),
                                 radius = (18f - alpha * 8f) * sx,
                                 center = Offset(ix * sx, iy * sy),
-                                style = Stroke(width = 2f * sx)
+                                style = Stroke(2f * sx)
                             )
                         }
 
-                        // Balín metálico (cromo realista)
                         val bx = ball.x * sx
                         val by = ball.y * sy
                         val br = ball.r * sx
                         drawCircle(Color.Black.copy(alpha = 0.34f), br, Offset(bx + 3f * sx, by + 4f * sy))
                         drawCircle(
                             brush = Brush.radialGradient(
-                                colors = listOf(Color.White, Color(0xFFE2E8F0), Color(0xFF64748B), Color(0xFF1E293B)),
-                                center = Offset(bx - br * 0.32f, by - br * 0.32f),
-                                radius = br * 1.25f
+                                listOf(Color.White, Color(0xFFE2E8F0), Color(0xFF64748B), Color(0xFF1E293B)),
+                                Offset(bx - br * 0.32f, by - br * 0.32f),
+                                br * 1.25f
                             ),
                             radius = br,
                             center = Offset(bx, by)
                         )
                     }
 
-                    // Banner de ¡GOOOL!
                     if (showGoalBanner) {
                         Box(
                             contentAlignment = Alignment.Center,
@@ -1526,34 +1713,27 @@ private fun PitchGameScreen(
                 }
             }
 
-            // Ayuda breve abajo
-            Text(
-                text = "Inclina el celular para mover el balín · Toca 🎯 para calibrar postura",
-                fontSize = 11.sp,
-                color = palette.textMuted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-            )
+            Spacer(Modifier.height(6.dp))
         }
 
         if (showGoalBanner || matchFinished) {
             GoalConfettiOverlay(teamPrimary = teamColor, teamSecondary = teamSecondary)
         }
 
-        // Diálogo de fin de partida (Contrarreloj, Torneo o 1 vs 1)
         if (matchFinished) {
-            val isVersus = mode == GameMode.VERSUS
+            val isTeams = mode == GameMode.VERSUS
             val title = when {
-                isVersus && versusState.winnerId == versusState.myPlayerId -> "¡Ganaste el 1 vs 1!"
-                isVersus && versusState.winnerId == "draw" -> "¡Empate!"
-                isVersus -> "Ganó ${versusState.opponentName}"
-                mode == GameMode.TOURNAMENT -> "¡Cancha ${currentLevel.label} superada!"
-                else -> "¡Tiempo terminado!"
+                isTeams && roomState.winnerTeam == "DRAW" -> "¡Empate!"
+                isTeams && roomState.winnerTeam == roomState.myTeam -> "¡Ganó Equipo ${roomState.winnerTeam}!"
+                isTeams -> "Ganó Equipo ${roomState.winnerTeam}"
+                mode == GameMode.TOURNAMENT -> "¡${currentLevel.label} superado!"
+                else -> "¡Tiempo!"
             }
+            val mvpLine = if (isTeams && roomState.mvpLabel.isNotBlank()) "\nMVP: ${roomState.mvpLabel}" else ""
             val summary = when {
-                isVersus -> "Marcador final: ${versusState.myName} ${versusState.myGoals} - ${versusState.opponentGoals} ${versusState.opponentName}"
-                mode == GameMode.TOURNAMENT -> "Anotaste 3 goles en ${currentLevel.label} en ${formatClock(elapsedSeconds)}"
-                else -> "¡Anotaste $goals goles en Contrarreloj (${currentLevel.label})!"
+                isTeams -> "Equipo A ${roomState.goalsA} - ${roomState.goalsB} Equipo B$mvpLine"
+                mode == GameMode.TOURNAMENT -> "3 goles en ${currentLevel.label} (${formatClock(elapsedSeconds)})"
+                else -> "¡$goals goles en 60 seg (${currentLevel.label})!"
             }
 
             AlertDialog(
@@ -1561,9 +1741,7 @@ private fun PitchGameScreen(
                 containerColor = palette.surfaceCard,
                 titleContentColor = palette.textPrimary,
                 textContentColor = palette.textMuted,
-                icon = {
-                    Icon(Icons.Rounded.SportsSoccer, null, tint = teamColor, modifier = Modifier.size(36.dp))
-                },
+                icon = { Icon(Icons.Rounded.SportsSoccer, null, tint = teamColor, modifier = Modifier.size(34.dp)) },
                 title = { Text(title, fontWeight = FontWeight.Black, textAlign = TextAlign.Center) },
                 text = {
                     Column(
@@ -1579,36 +1757,36 @@ private fun PitchGameScreen(
                         ) {
                             Icon(Icons.Rounded.Share, null, tint = teamColor, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Compartir resultado", color = teamColor, fontWeight = FontWeight.SemiBold)
+                            Text("Compartir", color = teamColor, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 },
                 confirmButton = {
-                    Button(
-                        onClick = {
-                            if (isVersus) {
-                                onVersusRematch()
-                            } else if (mode == GameMode.TOURNAMENT && currentLevel.number < 4) {
-                                currentLevel = PitchLevel.fromNumber(currentLevel.number + 1)
-                                resetSession()
-                            } else {
-                                resetSession()
+                    if (!isTeams || roomState.isHost) {
+                        Button(
+                            onClick = {
+                                if (isTeams) {
+                                    onTeamRematch()
+                                } else if (mode == GameMode.TOURNAMENT && currentLevel.number < 4) {
+                                    currentLevel = PitchLevel.fromNumber(currentLevel.number + 1)
+                                    resetSession()
+                                } else {
+                                    resetSession()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = teamColor)
+                        ) {
+                            val btnText = when {
+                                isTeams -> "Revancha"
+                                mode == GameMode.TOURNAMENT && currentLevel.number < 4 -> "Siguiente"
+                                else -> "Otra vez"
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = teamColor)
-                    ) {
-                        val btnText = when {
-                            isVersus -> "Revancha"
-                            mode == GameMode.TOURNAMENT && currentLevel.number < 4 -> "Siguiente nivel"
-                            else -> "Jugar otra vez"
+                            Text(btnText, color = Color.White, fontWeight = FontWeight.Bold)
                         }
-                        Text(btnText, color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = onBack) {
-                        Text("Menú", color = palette.textMuted)
-                    }
+                    TextButton(onClick = onBack) { Text("Salir", color = palette.textMuted) }
                 }
             )
         }
@@ -1616,7 +1794,7 @@ private fun PitchGameScreen(
 }
 
 @Composable
-private fun SmallIconCard(
+private fun CircleIconButton(
     icon: ImageVector,
     tint: Color,
     desc: String,
@@ -1625,23 +1803,43 @@ private fun SmallIconCard(
     val palette = LocalFutbolitoPalette.current
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(15.dp),
+        shape = CircleShape,
         color = palette.surfaceCard,
         border = BorderStroke(1.dp, palette.cardBorder),
         shadowElevation = 2.dp,
-        modifier = Modifier.size(44.dp)
+        modifier = Modifier.size(42.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Icon(imageVector = icon, contentDescription = desc, tint = tint, modifier = Modifier.size(21.dp))
+            Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(20.dp))
         }
     }
 }
 
 @Composable
-private fun ModeCard(
-    mode: GameMode,
+private fun PillIconAction(
     icon: ImageVector,
+    tint: Color,
+    alpha: Float,
+    desc: String,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .clickable { onClick() }
+            .alpha(alpha)
+    ) {
+        Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(19.dp))
+    }
+}
+
+@Composable
+private fun MinimalModeCard(
+    title: String,
     meta: String,
+    icon: ImageVector,
     selected: Boolean,
     accent: Color,
     onClick: () -> Unit,
@@ -1650,22 +1848,34 @@ private fun ModeCard(
     val palette = LocalFutbolitoPalette.current
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        color = palette.surfaceCard,
+        shape = RoundedCornerShape(24.dp),
+        color = palette.surfaceCard.copy(alpha = if (palette.isNight) 0.72f else 0.94f),
         border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) accent else palette.cardBorder),
-        shadowElevation = if (selected) 4.dp else 1.dp,
+        shadowElevation = if (selected) 5.dp else 1.dp,
         modifier = modifier
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Icon(icon, null, tint = accent, modifier = Modifier.size(22.dp))
-            Text(mode.title, fontSize = 14.sp, fontWeight = FontWeight.Black, color = palette.textPrimary)
-            Text(meta, fontSize = 11.sp, color = palette.textMuted, maxLines = 1)
+        Column(
+            modifier = Modifier.padding(vertical = 14.dp, horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (selected) accent.copy(alpha = 0.18f) else palette.background.copy(alpha = 0.65f))
+            ) {
+                Icon(icon, null, tint = if (selected) accent else palette.textMuted, modifier = Modifier.size(22.dp))
+            }
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary, maxLines = 1)
+            Text(meta, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textMuted, maxLines = 1)
         }
     }
 }
 
 @Composable
-private fun ToggleChipCard(
+private fun ModeSegmentBtn(
     icon: ImageVector,
     label: String,
     active: Boolean,
@@ -1676,19 +1886,85 @@ private fun ToggleChipCard(
     val palette = LocalFutbolitoPalette.current
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfaceCard,
-        border = BorderStroke(1.dp, palette.cardBorder),
+        shape = RoundedCornerShape(12.dp),
+        color = if (active) accent else Color.Transparent,
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 10.dp),
+            modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(icon, null, tint = if (active) accent else palette.textMuted, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            Icon(icon, null, tint = if (active) Color.White else palette.textMuted, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(5.dp))
+            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (active) Color.White else palette.textMuted, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun TeamRosterCard(
+    title: String,
+    color: Color,
+    players: List<com.futbolito.app.network.TeamMember>,
+    isMyTeam: Boolean,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalFutbolitoPalette.current
+    Surface(
+        onClick = onSelect,
+        shape = RoundedCornerShape(22.dp),
+        color = palette.surfaceCard,
+        border = BorderStroke(if (isMyTeam) 2.dp else 1.dp, if (isMyTeam) color else palette.cardBorder),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, fontSize = 12.sp, fontWeight = FontWeight.Black, color = color)
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(color.copy(alpha = 0.18f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text("${players.size}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = color)
+                }
+            }
+
+            if (players.isEmpty()) {
+                Text("Vacío", fontSize = 11.sp, color = palette.textMuted)
+            } else {
+                players.forEach { p ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
+                        Text(
+                            text = if (p.isHost) "${p.name} ★" else p.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = if (isMyTeam) "Tu equipo ✓" else "Toca para unirte",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isMyTeam) color else palette.textMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+            )
         }
     }
 }
@@ -1777,4 +2053,3 @@ private fun formatClock(totalSeconds: Int): String {
     val secs = totalSeconds.coerceAtLeast(0) % 60
     return "%02d:%02d".format(mins, secs)
 }
-

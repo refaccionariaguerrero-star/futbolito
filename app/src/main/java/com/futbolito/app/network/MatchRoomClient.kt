@@ -10,25 +10,11 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-data class VersusSnapshot(
-    val status: String = "idle", // idle, connecting, waiting, playing, finished, error
-    val roomCode: String = "",
-    val myPlayerId: String = "",
-    val myName: String = "Tú",
-    val opponentName: String = "Rival",
-    val myGoals: Int = 0,
-    val opponentGoals: Int = 0,
-    val remainingSeconds: Int = 60,
-    val levelNumber: Int = 2,
-    val winnerId: String = "",
-    val errorMessage: String = ""
-)
-
 /**
- * Cliente WebSocket ligero para salas 1 vs 1 en tiempo real.
+ * Cliente WebSocket para salas multijugador por equipos EN LÍNEA (Wi-Fi / Datos móviles vía Render).
  */
 class MatchRoomClient(
-    private val onStateChange: (VersusSnapshot) -> Unit
+    private val onStateChange: (TeamRoomSnapshot) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val client = OkHttpClient.Builder()
@@ -37,42 +23,58 @@ class MatchRoomClient(
         .build()
 
     private var socket: WebSocket? = null
-    private var snapshot = VersusSnapshot()
+    private var snapshot = TeamRoomSnapshot()
 
-    private fun emit(newState: VersusSnapshot) {
+    private fun emit(newState: TeamRoomSnapshot) {
         snapshot = newState
         mainHandler.post { onStateChange(newState) }
     }
 
     fun createRoom(serverUrl: String, playerName: String, durationSec: Int, levelNumber: Int) {
         connect(serverUrl) { ws ->
-            val payload = JSONObject().apply {
-                put("type", "create_room")
-                put("name", playerName)
-                put("durationSec", durationSec)
-                put("level", levelNumber)
-            }
-            ws.send(payload.toString())
+            ws.send(
+                JSONObject().apply {
+                    put("type", "create_room")
+                    put("name", playerName)
+                    put("durationSec", durationSec)
+                    put("level", levelNumber)
+                }.toString()
+            )
         }
     }
 
     fun joinRoom(serverUrl: String, code: String, playerName: String) {
         connect(serverUrl) { ws ->
-            val payload = JSONObject().apply {
-                put("type", "join_room")
-                put("code", code.trim().uppercase())
-                put("name", playerName)
-            }
-            ws.send(payload.toString())
+            ws.send(
+                JSONObject().apply {
+                    put("type", "join_room")
+                    put("code", code.trim().uppercase())
+                    put("name", playerName)
+                }.toString()
+            )
         }
+    }
+
+    fun switchTeam(team: String) {
+        socket?.send(JSONObject().put("type", "switch_team").put("team", team).toString())
+    }
+
+    fun updateSettings(durationSec: Int, levelNumber: Int) {
+        socket?.send(
+            JSONObject()
+                .put("type", "update_settings")
+                .put("durationSec", durationSec)
+                .put("level", levelNumber)
+                .toString()
+        )
+    }
+
+    fun startMatch() {
+        socket?.send(JSONObject().put("type", "start_match").toString())
     }
 
     fun sendGoal() {
         socket?.send(JSONObject().put("type", "goal").toString())
-    }
-
-    fun requestRematch() {
-        socket?.send(JSONObject().put("type", "rematch").toString())
     }
 
     fun disconnect() {
@@ -81,12 +83,17 @@ class MatchRoomClient(
         } catch (_: Exception) {
         }
         socket = null
-        emit(VersusSnapshot(status = "idle"))
+        emit(TeamRoomSnapshot(status = "idle", isLocal = false))
     }
 
     private fun connect(serverUrl: String, onOpenAction: (WebSocket) -> Unit) {
-        disconnect()
-        emit(VersusSnapshot(status = "connecting"))
+        try {
+            socket?.close(1000, "Reconectando")
+        } catch (_: Exception) {
+        }
+        socket = null
+        emit(TeamRoomSnapshot(status = "connecting", isLocal = false))
+
         val cleanUrl = serverUrl.trim()
             .replace("https://", "wss://")
             .replace("http://", "ws://")
@@ -94,7 +101,7 @@ class MatchRoomClient(
         val request = try {
             Request.Builder().url(cleanUrl).build()
         } catch (_: Exception) {
-            emit(VersusSnapshot(status = "error", errorMessage = "URL de servidor inválida."))
+            emit(TeamRoomSnapshot(status = "error", isLocal = false, errorMessage = "URL de servidor inválida."))
             return
         }
 
@@ -104,95 +111,66 @@ class MatchRoomClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMessage(text)
+                handleJsonMessage(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 emit(
                     snapshot.copy(
                         status = "error",
-                        errorMessage = "No se pudo conectar a la sala 1 vs 1. Verifica que el servidor en Render esté activo."
+                        isLocal = false,
+                        errorMessage = "Sin conexión al servidor en línea. Verifica Render o usa modo Local."
                     )
                 )
             }
         })
     }
 
-    private fun handleMessage(text: String) {
+    private fun handleJsonMessage(text: String) {
         try {
             val json = JSONObject(text)
             when (json.optString("type")) {
-                "room_created" -> emit(
-                    snapshot.copy(
-                        status = "waiting",
-                        roomCode = json.optString("code"),
-                        myPlayerId = json.optString("playerId", "p1"),
-                        remainingSeconds = json.optInt("durationSec", 60),
-                        levelNumber = json.optInt("level", 2),
-                        errorMessage = ""
-                    )
-                )
-                "joined" -> emit(
-                    snapshot.copy(
-                        roomCode = json.optString("code"),
-                        myPlayerId = json.optString("playerId", "p2")
-                    )
-                )
-                "match_start" -> {
-                    val p1 = json.optJSONObject("p1")
-                    val p2 = json.optJSONObject("p2")
-                    val amP1 = snapshot.myPlayerId == "p1"
-                    val myObj = if (amP1) p1 else p2
-                    val oppObj = if (amP1) p2 else p1
+                "welcome" -> emit(snapshot.copy(myPlayerId = json.optString("playerId")))
+                "room_state" -> {
+                    val arr = json.optJSONArray("players")
+                    val list = mutableListOf<TeamMember>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            list.add(
+                                TeamMember(
+                                    id = obj.optString("id"),
+                                    name = obj.optString("name"),
+                                    team = obj.optString("team", "A"),
+                                    goals = obj.optInt("goals", 0),
+                                    isHost = obj.optBoolean("isHost", false)
+                                )
+                            )
+                        }
+                    }
                     emit(
                         snapshot.copy(
-                            status = "playing",
+                            status = json.optString("status", "waiting"),
+                            isLocal = false,
                             roomCode = json.optString("code", snapshot.roomCode),
-                            remainingSeconds = json.optInt("durationSec", 60),
-                            levelNumber = json.optInt("level", 2),
-                            myName = myObj?.optString("name", "Tú") ?: "Tú",
-                            opponentName = oppObj?.optString("name", "Rival") ?: "Rival",
-                            myGoals = 0,
-                            opponentGoals = 0,
-                            winnerId = ""
+                            hostId = json.optString("hostId", snapshot.hostId),
+                            durationSec = json.optInt("durationSec", snapshot.durationSec),
+                            remainingSeconds = json.optInt("remaining", snapshot.remainingSeconds),
+                            levelNumber = json.optInt("level", snapshot.levelNumber),
+                            goalsA = json.optInt("goalsA", 0),
+                            goalsB = json.optInt("goalsB", 0),
+                            players = list,
+                            winnerTeam = json.optString("winnerTeam", snapshot.winnerTeam),
+                            mvpLabel = json.optString("mvp", snapshot.mvpLabel),
+                            errorMessage = ""
                         )
                     )
                 }
-                "score_update" -> {
-                    val p1 = json.optJSONObject("p1")
-                    val p2 = json.optJSONObject("p2")
-                    val amP1 = snapshot.myPlayerId == "p1"
-                    val myObj = if (amP1) p1 else p2
-                    val oppObj = if (amP1) p2 else p1
-                    emit(
-                        snapshot.copy(
-                            myGoals = myObj?.optInt("goals", snapshot.myGoals) ?: snapshot.myGoals,
-                            opponentGoals = oppObj?.optInt("goals", snapshot.opponentGoals) ?: snapshot.opponentGoals
-                        )
-                    )
-                }
-                "tick" -> emit(
-                    snapshot.copy(remainingSeconds = json.optInt("remaining", snapshot.remainingSeconds))
-                )
-                "match_end" -> {
-                    val p1 = json.optJSONObject("p1")
-                    val p2 = json.optJSONObject("p2")
-                    val amP1 = snapshot.myPlayerId == "p1"
-                    val myObj = if (amP1) p1 else p2
-                    val oppObj = if (amP1) p2 else p1
-                    emit(
-                        snapshot.copy(
-                            status = "finished",
-                            winnerId = json.optString("winnerId", "draw"),
-                            myGoals = myObj?.optInt("goals", snapshot.myGoals) ?: snapshot.myGoals,
-                            opponentGoals = oppObj?.optInt("goals", snapshot.opponentGoals) ?: snapshot.opponentGoals
-                        )
-                    )
-                }
-                "opponent_left", "error" -> emit(
+                "tick" -> emit(snapshot.copy(remainingSeconds = json.optInt("remaining", snapshot.remainingSeconds)))
+                "error" -> emit(
                     snapshot.copy(
                         status = "error",
-                        errorMessage = json.optString("message", "Conexión interrumpida.")
+                        errorMessage = json.optString("message", "Error en la sala.")
                     )
                 )
             }
@@ -200,4 +178,3 @@ class MatchRoomClient(
         }
     }
 }
-
