@@ -1,0 +1,26 @@
+# Archivos locales, secretos y llaves de firma (NUNCA subir a GitHub)
+local.properties
+keystore/
+*.jks
+*.keystore
+*.p12
+hs_err_pid*.log
+
+# Compilación Gradle / Android
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+
+# Servidor Node
+server/node_modules/
+
+# IDEs
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
