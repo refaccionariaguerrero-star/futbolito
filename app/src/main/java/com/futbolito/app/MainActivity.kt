@@ -99,6 +99,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -174,6 +175,7 @@ fun FutbolitoApp() {
     var currentScreen by remember { mutableStateOf(AppScreen.MENU) }
     var selectedMode by remember { mutableStateOf(GameMode.TIME_ATTACK) }
     var selectedLevel by remember { mutableStateOf(PitchLevel.CLASSIC) }
+    var selectedVariant by remember { mutableIntStateOf(0) }
 
     // Estado unificado de Sala Multijugador (Local LAN sin internet + En Línea Render)
     var roomState by remember { mutableStateOf(TeamRoomSnapshot()) }
@@ -344,6 +346,7 @@ fun FutbolitoApp() {
                     MinimalistMenuScreen(
                         selectedMode = selectedMode,
                         selectedLevel = selectedLevel,
+                        selectedVariant = selectedVariant,
                         teamColorIdx = teamColorIdx,
                         customLogo = customLogoBitmap,
                         nightMode = nightMode,
@@ -372,7 +375,11 @@ fun FutbolitoApp() {
                                 currentScreen = AppScreen.TEAM_LOBBY
                             }
                         },
-                        onSelectLevel = { selectedLevel = it },
+                        onSelectLevel = { lvl ->
+                            selectedLevel = lvl
+                            selectedVariant = 0
+                        },
+                        onSelectVariant = { selectedVariant = it },
                         onPlay = {
                             if (selectedMode == GameMode.VERSUS) {
                                 currentScreen = AppScreen.TEAM_LOBBY
@@ -450,6 +457,7 @@ fun FutbolitoApp() {
                     PitchGameScreen(
                         mode = selectedMode,
                         initialLevel = selectedLevel,
+                        initialVariant = selectedVariant,
                         teamColor = teamColor.primary,
                         teamSecondary = teamColor.secondary,
                         customLogo = customLogoBitmap,
@@ -527,6 +535,7 @@ fun FutbolitoApp() {
 private fun MinimalistMenuScreen(
     selectedMode: GameMode,
     selectedLevel: PitchLevel,
+    selectedVariant: Int,
     teamColorIdx: Int,
     customLogo: Bitmap?,
     nightMode: Boolean,
@@ -542,6 +551,7 @@ private fun MinimalistMenuScreen(
     onSelectColor: (Int) -> Unit,
     onSelectMode: (GameMode) -> Unit,
     onSelectLevel: (PitchLevel) -> Unit,
+    onSelectVariant: (Int) -> Unit,
     onPlay: () -> Unit,
     onToggleSound: () -> Unit,
     onToggleHaptics: () -> Unit,
@@ -760,29 +770,57 @@ private fun MinimalistMenuScreen(
             }
         }
 
-        // 4. Barra segmentada única de dificultad
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = palette.surfaceCard.copy(alpha = if (nightMode) 0.65f else 0.9f),
-            border = BorderStroke(1.dp, palette.cardBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                PitchLevel.entries.forEach { lvl ->
-                    val act = lvl == selectedLevel
+        // 4. Barra segmentada de dificultad + 3 formaciones (10 vs 10) de esa dificultad
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.surfaceCard.copy(alpha = if (nightMode) 0.65f else 0.9f),
+                border = BorderStroke(1.dp, palette.cardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PitchLevel.entries.forEach { lvl ->
+                        val act = lvl == selectedLevel
+                        Surface(
+                            onClick = { onSelectLevel(lvl) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (act) accent else Color.Transparent,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = lvl.label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (act) Color.White else palette.textMuted,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3 formaciones tácticas disponibles para la dificultad activa
+            val variants = remember(selectedLevel) { FutbolitoEngine.boardsForLevel(selectedLevel) }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                variants.forEach { boardDef ->
+                    val act = boardDef.variantIndex == selectedVariant
                     Surface(
-                        onClick = { onSelectLevel(lvl) },
+                        onClick = { onSelectVariant(boardDef.variantIndex) },
                         shape = RoundedCornerShape(12.dp),
-                        color = if (act) accent else Color.Transparent,
+                        color = if (act) accent.copy(alpha = 0.18f) else palette.surfaceCard.copy(alpha = if (nightMode) 0.5f else 0.8f),
+                        border = BorderStroke(1.dp, if (act) accent else palette.cardBorder),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = lvl.label,
-                            fontSize = 12.sp,
+                            text = boardDef.name,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (act) Color.White else palette.textMuted,
+                            color = if (act) accent else palette.textMuted,
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(vertical = 9.dp)
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp)
                         )
                     }
                 }
@@ -1213,6 +1251,7 @@ private fun TeamLobbyScreen(
 private fun PitchGameScreen(
     mode: GameMode,
     initialLevel: PitchLevel,
+    initialVariant: Int,
     teamColor: Color,
     teamSecondary: Color,
     customLogo: Bitmap?,
@@ -1231,9 +1270,10 @@ private fun PitchGameScreen(
     val logoImageBitmap = remember(customLogo) { customLogo?.asImageBitmap() }
 
     var currentLevel by remember(initialLevel) { mutableStateOf(initialLevel) }
+    var currentVariant by remember(initialVariant) { mutableIntStateOf(initialVariant) }
     var targetGoal by remember { mutableStateOf(TargetGoal.TOP) }
-    var layout by remember(currentLevel, targetGoal) {
-        mutableStateOf(FutbolitoEngine.buildLayout(currentLevel, targetGoal))
+    var layout by remember(currentLevel, currentVariant, targetGoal) {
+        mutableStateOf(FutbolitoEngine.buildLayout(currentLevel, targetGoal, currentVariant))
     }
 
     var ball by remember { mutableStateOf(FutbolitoEngine.initialBall(TargetGoal.TOP)) }
@@ -1276,7 +1316,7 @@ private fun PitchGameScreen(
 
     fun resetSession() {
         targetGoal = TargetGoal.TOP
-        layout = FutbolitoEngine.buildLayout(currentLevel, targetGoal)
+        layout = FutbolitoEngine.buildLayout(currentLevel, targetGoal, currentVariant)
         ball = FutbolitoEngine.initialBall(TargetGoal.TOP)
         bonusStar = FutbolitoEngine.spawnBonusStar()
         goals = 0
@@ -1389,7 +1429,7 @@ private fun PitchGameScreen(
                     GameMode.BACK_AND_FORTH -> {
                         prefs.bestBackAndForthGoals = goals
                         targetGoal = if (targetGoal == TargetGoal.TOP) TargetGoal.BOTTOM else TargetGoal.TOP
-                        layout = FutbolitoEngine.buildLayout(currentLevel, targetGoal)
+                        layout = FutbolitoEngine.buildLayout(currentLevel, targetGoal, currentVariant)
                         ball = FutbolitoEngine.initialBall(targetGoal)
                         bonusStar = FutbolitoEngine.spawnBonusStar()
                     }
@@ -1432,11 +1472,11 @@ private fun PitchGameScreen(
                     )
                     Text(
                         text = when {
-                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.TOP -> "Portería ↑"
-                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.BOTTOM -> "Portería ↓"
-                            mode == GameMode.TOURNAMENT -> "${currentLevel.label} · 3 goles"
-                            mode == GameMode.VERSUS -> if (roomState.isLocal) "Local" else roomState.roomCode
-                            else -> currentLevel.label
+                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.TOP -> "${layout.boardName} · Portería ↑"
+                            mode == GameMode.BACK_AND_FORTH && targetGoal == TargetGoal.BOTTOM -> "${layout.boardName} · Portería ↓"
+                            mode == GameMode.TOURNAMENT -> "${currentLevel.label} · ${layout.boardName}"
+                            mode == GameMode.VERSUS -> if (roomState.isLocal) "Local · ${layout.boardName}" else roomState.roomCode
+                            else -> "${currentLevel.label} · ${layout.boardName}"
                         },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -1554,13 +1594,13 @@ private fun PitchGameScreen(
                         )
                         drawCircle(
                             color = lineColor,
-                            radius = 42f * sx,
+                            radius = 52f * sx,
                             center = Offset(size.width / 2f, size.height / 2f),
                             style = Stroke(width = 2f * sx)
                         )
 
                         if (logoImageBitmap != null) {
-                            val rLogo = 36f * sx
+                            val rLogo = 48f * sx
                             val cx = size.width / 2f
                             val cy = size.height / 2f
                             val clipCircle = Path().apply {
@@ -1571,7 +1611,7 @@ private fun PitchGameScreen(
                                     image = logoImageBitmap,
                                     dstOffset = IntOffset((cx - rLogo).roundToInt(), (cy - rLogo).roundToInt()),
                                     dstSize = IntSize((rLogo * 2f).roundToInt(), (rLogo * 2f).roundToInt()),
-                                    alpha = if (palette.isNight) 0.50f else 0.65f
+                                    alpha = if (palette.isNight) 0.54f else 0.72f
                                 )
                             }
                         }
@@ -1618,47 +1658,78 @@ private fun PitchGameScreen(
                             drawPath(starPath, color = Color.White, style = Stroke(1.5f * sx))
                         }
 
+                        // Arcos curvos de acrílico (lunas en esquinas, medias lunas de portería y arcos centrales)
+                        layout.arcs.forEach { arc ->
+                            val arcLeft = (arc.cx - arc.radius) * sx
+                            val arcTop = (arc.cy - arc.radius) * sy
+                            val arcSize = Size(arc.radius * 2f * sx, arc.radius * 2f * sy)
+                            val strokeW = arc.thickness * sx
+
+                            drawArc(
+                                color = Color.Black.copy(alpha = 0.22f),
+                                startAngle = arc.startDeg,
+                                sweepAngle = arc.sweepDeg,
+                                useCenter = false,
+                                topLeft = Offset(arcLeft + 2f * sx, arcTop + 3f * sy),
+                                size = arcSize,
+                                style = Stroke(width = strokeW + 1f, cap = StrokeCap.Round)
+                            )
+                            drawArc(
+                                color = Color(0xFFF8FAFC).copy(alpha = 0.88f),
+                                startAngle = arc.startDeg,
+                                sweepAngle = arc.sweepDeg,
+                                useCenter = false,
+                                topLeft = Offset(arcLeft, arcTop),
+                                size = arcSize,
+                                style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                            )
+                            drawArc(
+                                color = Color.White.copy(alpha = 0.96f),
+                                startAngle = arc.startDeg,
+                                sweepAngle = arc.sweepDeg,
+                                useCenter = false,
+                                topLeft = Offset(arcLeft, arcTop),
+                                size = arcSize,
+                                style = Stroke(width = 1.4f * sx, cap = StrokeCap.Round)
+                            )
+                        }
+
                         layout.walls.forEach { w ->
                             drawRoundRect(
                                 Color.Black.copy(alpha = 0.20f),
                                 Offset((w.x + 2f) * sx, (w.y + 3f) * sy),
                                 Size(w.w * sx, w.h * sy),
-                                CornerRadius(4f * sx, 4f * sy)
+                                CornerRadius(3f * sx, 3f * sy)
                             )
                             drawRoundRect(
                                 brush = Brush.verticalGradient(
-                                    listOf(Color.White.copy(alpha = 0.90f), Color(0xFFCBD5E1).copy(alpha = 0.60f)),
+                                    listOf(Color.White.copy(alpha = 0.90f), Color(0xFFCBD5E1).copy(alpha = 0.65f)),
                                     w.y * sy,
                                     (w.y + w.h) * sy
                                 ),
                                 topLeft = Offset(w.x * sx, w.y * sy),
                                 size = Size(w.w * sx, w.h * sy),
-                                cornerRadius = CornerRadius(4f * sx, 4f * sy)
+                                cornerRadius = CornerRadius(3f * sx, 3f * sy)
                             )
                         }
 
+                        // 20 jugadores (10 arriba rivales + 10 abajo de tu equipo)
                         layout.pegs.forEach { p ->
                             val px = p.x * sx
                             val py = p.y * sy
                             val pr = p.r * sx
-                            drawCircle(Color.Black.copy(alpha = 0.24f), pr, Offset(px + 2f * sx, py + 3f * sy))
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    listOf(Color.White, Color(0xFFE2E8F0).copy(alpha = 0.72f), Color(0xFF94A3B8).copy(alpha = 0.5f)),
-                                    Offset(px - pr * 0.3f, py - pr * 0.3f),
-                                    pr * 1.2f
-                                ),
-                                radius = pr,
-                                center = Offset(px, py)
-                            )
+                            drawCircle(Color.Black.copy(alpha = 0.26f), pr, Offset(px + 1.5f * sx, py + 2.5f * sy))
+                            drawCircle(Color(0xFFF8FAFC).copy(alpha = 0.94f), pr, Offset(px, py))
+                            val coreColor = if (p.isTopSide) Color(0xFFEF4444) else teamColor
+                            drawCircle(coreColor, pr * 0.48f, Offset(px, py))
                         }
 
                         if (layout.level.hasMovingKeeper) {
                             val kx = keeperX * sx
                             val ky = layout.keeperY * sy
-                            val kr = 8.5f * sx
+                            val kr = 7.2f * sx
                             drawCircle(Color.Black.copy(alpha = 0.3f), kr, Offset(kx + 2f * sx, ky + 3f * sy))
-                            drawCircle(teamColor, kr, Offset(kx, ky))
+                            drawCircle(Color(0xFFEF4444), kr, Offset(kx, ky))
                             drawCircle(Color.White, kr, Offset(kx, ky), style = Stroke(2f * sx))
                         }
 

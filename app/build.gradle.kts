@@ -21,8 +21,8 @@ android {
         applicationId = "com.futbolito.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         // Repositorio público de GitHub para auto-actualizaciones y enlace directo
         buildConfigField("String", "GITHUB_OWNER", "\"refaccionariaguerrero-star\"")
